@@ -232,18 +232,27 @@ def in_window(start: str, end: str) -> bool:
 
 async def publish(bot: Bot, take) -> bool:
     tid = take["id"]
-    album = len(json.loads(take["media"] or "[]")) > 1
-    contact = await render.contact_of(take)
-    text = await render.build_text(take, contact if album else None)
-    markup = kb([[btn(contact[1], url=contact[0])]]) if contact and not album else None
-    try:
-        msgs = await render.send_take(bot, CHANNEL_ID, take, text, markup)
-    except Exception as e:
-        logging.exception("publish failed")
-        await db.update_take(tid, status="failed")
-        await refresh_ctrl(bot, await db.get_take(tid))
-        await render.safe_send(bot, OWNER_ID, f"⚠️ Не удалось опубликовать тейк #{tid}: {html.escape(str(e))}")
-        return False
+    msgs = None
+    ids = json.loads(take.get("preview_msgs") or "[]")
+    if ids and await db.get_s("forward_mode"):
+        try:
+            msgs = await bot.forward_messages(CHANNEL_ID, take["user_id"], ids)
+        except Exception:
+            logging.warning("Тейк #%s: переслать не вышло, публикую обычным способом", tid)
+            msgs = None
+    if not msgs:
+        album = len(json.loads(take["media"] or "[]")) > 1
+        contact = await render.contact_of(take)
+        text = await render.build_text(take, contact if album else None)
+        markup = kb([[btn(contact[1], url=contact[0])]]) if contact and not album else None
+        try:
+            msgs = await render.send_take(bot, CHANNEL_ID, take, text, markup)
+        except Exception as e:
+            logging.exception("publish failed")
+            await db.update_take(tid, status="failed")
+            await refresh_ctrl(bot, await db.get_take(tid))
+            await render.safe_send(bot, OWNER_ID, f"⚠️ Не удалось опубликовать тейк #{tid}: {html.escape(str(e))}")
+            return False
     await db.update_take(tid, status="published", published=db.now(), channel_msg=msgs[0].message_id)
     await db.set_s("last_post_at", db.now())
     text = (await db.get_s("t_published")).replace("{id}", str(tid)).replace(
