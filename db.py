@@ -61,8 +61,8 @@ async def init():
     global _db
     _db = await aiosqlite.connect(DB_PATH)
     _db.row_factory = aiosqlite.Row
-    await _db.executescript(SCHEMA)
-       for col in ("contact TEXT", "preview_msgs TEXT"):
+           await _db.executescript(SCHEMA)
+    for col in ("contact TEXT", "preview_msgs TEXT"):
         try:
             await _db.execute(f"ALTER TABLE takes ADD COLUMN {col}")
         except Exception:
