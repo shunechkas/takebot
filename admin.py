@@ -106,16 +106,17 @@ async def menu(target):
     paused, status = await pause_state()
     mode = AI_MODES.get(await db.get_s("ai_mode"), "выкл")
     cmode = CONTACT_MODES.get(await db.get_s("contact_mode") or "full", CONTACT_MODES["full"])
+    fw = "вкл" if await db.get_s("forward_mode") else "выкл"
     text = (f"⚙️ <b>Панель управления</b>\n\n"
             f"Статус: {status}\n"
             f"В очереди: {await db.queue_count()}  |  Кулдаун: {await db.get_s('cooldown_min'):g} мин\n"
             f"Расписание (МСК): {await db.get_s('sched_start')}–{await db.get_s('sched_end')}\n"
             f"Лимит тейков: раз в {await db.get_s('limit_hours'):g} ч  |  ИИ: {mode}\n"
-            f"Контакты: {cmode}")
+            f"Контакты: {cmode}  |  Пересылка: {fw}")
     await show(target, text, [
         [btn("🎨 Оформление и тексты", "a:texts")],
         [btn("🏷 Хештеги", "a:tags"), btn(f"🤖 ИИ: {mode}", "a:ai")],
-        [btn("📩 Контакты", "a:ct")],
+        [btn("📩 Контакты", "a:ct"), btn(f"📨 Пересылка: {fw}", "a:fw")],
         [btn("⏱ Кулдаун", "a:in:cooldown_min"), btn("🕘 Расписание", "a:in:sched"),
          btn("🔢 Лимит", "a:in:limit_hours")],
         [btn("👮 Модераторы", "a:mods"), btn("🚫 Баны", "a:bans")],
@@ -124,6 +125,20 @@ async def menu(target):
          btn("▶️ Снять паузу", "a:pt:off") if paused else btn("⏸ Пауза", "a:pz")],
     ])
 
+
+@router.callback_query(F.data.in_({"a:fw", "a:fwt"}))
+async def cb_forward(cb: CallbackQuery):
+    if cb.data == "a:fwt":
+        await db.set_s("forward_mode", not await db.get_s("forward_mode"))
+    on = await db.get_s("forward_mode")
+    text = (f"📨 <b>Пересылка от бота: {'вкл' if on else 'выкл'}</b>\n\n"
+            "• <b>вкл</b>: в канал пересылается превью, которое бот показал автору. "
+            "Сверху «Переслано от» бота, зато сохраняются премиум-эмодзи. "
+            "Кнопки под постом нет, ссылка «Связаться с автором» стоит в тексте\n"
+            "• <b>выкл</b>: обычный пост от имени канала с кнопкой\n\n"
+            "Если переслать не получится (например, автор удалил переписку с ботом), "
+            "тейк выйдет обычным способом. Работает для тейков, отправленных после включения.")
+    await show(cb, text, [[btn("🔄 Выключить" if on else "🔄 Включить", "a:fwt")], HOME])
 
 @router.message(Command("admin", "cancel"))
 async def cmd_admin(message: Message, state: FSMContext):
