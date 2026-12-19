@@ -316,8 +316,8 @@ async def cb_edit(cb: CallbackQuery, state: FSMContext):
     await state.set_state(TakeSG.content)
     await state.update_data(edit_id=take["id"], type_tag=take["type_tag"], cat_tag=take["cat_tag"],
                             contact=take.get("contact"))
-await cb.message.answer("пришли новую версию тейка\n"
-                        "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
+    await cb.message.answer("пришли новую версию тейка\n"
+                            "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
     await cb.answer()
 
 
