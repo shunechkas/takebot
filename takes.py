@@ -40,8 +40,8 @@ async def contact_mode() -> str:
 async def contact_kb():
     rows = []
     if await contact_mode() == "full":
-        rows.append([btn("🤖 Анонимно через бота", "cn:bot")])
-    rows += [[btn("🚫 Без контакта", "cn:none")], [btn("❌ Отмена", "x")]]
+        rows.append([btn("🤖 анонимно через бота", "cn:bot")])
+    rows += [[btn("🚫 без контакта", "cn:none")], [btn("❌ Отмена", "x")]]
     return kb(rows)
 
 
@@ -167,7 +167,7 @@ async def on_content(message: Message, state: FSMContext, bot: Bot):
         if not html_text and (m.text or m.caption):
             html_text = m.html_text  # сохраняет форматирование и премиум-эмодзи
     if not html_text.strip():
-        return await message.answer("Добавь к тейку текст с описанием 🙏")
+        return await message.answer("добавь к тейку текст с описанием")
 
     await state.update_data(html=html_text, media=media)
     if data.get("edit_id"):
@@ -227,7 +227,7 @@ async def on_contact_input(message: Message, state: FSMContext, bot: Bot):
     link = render.normalize_contact(message.text)
     if not link:
         return await message.answer(
-            "Не похоже на контакт 🤔\nПришли @username или ссылку, которая начинается с https:// "
+            "\nПришли @username или ссылку, которая начинается с https:// "
             "или t.me/, либо выбери вариант кнопкой.", reply_markup=await contact_kb())
     await state.update_data(contact=link)
     await show_preview(message.chat.id, state, bot)
@@ -241,22 +241,25 @@ async def show_preview(chat_id: int, state: FSMContext, bot: Bot):
     if render.plain_len(text) > limit:
         await state.set_state(TakeSG.content)
         return await render.safe_send(
-            bot, chat_id, f"😬 Слишком длинно: {render.plain_len(text)} из {limit} символов "
-                          "(считая оформление). Сократи текст и пришли тейк заново.")
+            bot, chat_id, f"слишком длинный тейк! лимит {render.plain_len(text)} из {limit} символов "
+                          "(считая оформление). попробуй сократить и пришли заново")
     await state.set_state(TakeSG.confirm)
-    await bot.send_message(chat_id, "👀 Так тейк будет выглядеть в канале:")
+    await bot.send_message(chat_id, "так твой тейк будет выглядеть в канале:")
+    ids = []
     try:
-        await render.send_take(bot, chat_id, take, text)
+        msgs = await render.send_take(bot, chat_id, take, text)
+        ids = [m.message_id for m in msgs]
     except Exception:
-        await bot.send_message(chat_id, "Не получилось показать превью, но тейк можно отправить.")
-    await bot.send_message(chat_id, "Всё верно?", reply_markup=kb([
-        [btn("✅ Отправить", "ok")], [btn("✏️ Переписать", "rw"), btn("❌ Отмена", "x")]]))
+        await bot.send_message(chat_id, "не получилось показать превью, но тейк можно отправить")
+    await state.update_data(preview_ids=ids)
+    await bot.send_message(chat_id, "все верно?", reply_markup=kb([
+        [btn("✅ отправить", "ok")], [btn("✏️ переписать", "rw"), btn("❌ отменить", "x")]]))
 
 
 @router.callback_query(TakeSG.confirm, F.data == "rw")
 async def cb_rewrite(cb: CallbackQuery, state: FSMContext):
     await state.set_state(TakeSG.content)
-    await cb.message.edit_text("Хорошо, пришли тейк заново ✍️")
+    await cb.message.edit_text("хорошо, пришли тейк заново")
     await cb.answer()
 
 
@@ -269,11 +272,11 @@ async def cb_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if d.get("edit_id"):
         take = await db.get_take(d["edit_id"])
         if not take or take["user_id"] != uid or take["status"] != "pending":
-            return await cb.message.answer("Тейк уже проверен, изменить его нельзя.")
+            return await cb.message.answer("тейк уже проверен, изменить его нельзя")
         await moder.delete_mod_msgs(bot, take)
         await db.update_take(take["id"], html=d["html"], media=media, edited=1, ai_note=None)
         tid = take["id"]
-        await cb.message.answer(f"✏️ Тейк #{tid} обновлён и снова на проверке.", reply_markup=edit_kb(tid))
+        await cb.message.answer(f"тейк #{tid} обновлён и снова на проверке", reply_markup=edit_kb(tid))
     else:
         tid = await db.create_take(user_id=uid, type_tag=d["type_tag"], cat_tag=d["cat_tag"],
                                    html=d["html"], media=media, contact=d.get("contact", ""),
@@ -289,13 +292,13 @@ async def cb_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
 async def cb_edit(cb: CallbackQuery, state: FSMContext):
     take = await db.get_take(int(cb.data[3:]))
     if not take or take["user_id"] != cb.from_user.id or take["status"] != "pending":
-        return await cb.answer("Тейк уже проверен, изменить его нельзя", show_alert=True)
+        return await cb.answer("тейк уже проверен, изменить его нельзя", show_alert=True)
     await state.clear()
     await state.set_state(TakeSG.content)
     await state.update_data(edit_id=take["id"], type_tag=take["type_tag"], cat_tag=take["cat_tag"],
                             contact=take.get("contact"))
-    await cb.message.answer("Пришли новую версию тейка (текст, фото или альбом). "
-                            "Хештеги и контакт останутся прежними.", reply_markup=CANCEL)
+    await cb.message.answer("пришли новую версию тейка"
+                            "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
     await cb.answer()
 
 
@@ -309,17 +312,17 @@ async def on_contact(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     if await db.is_banned(message.from_user.id):
         return
-    reply = kb([[btn("↩️ Ответить", f"re:{message.from_user.id}:{d['tid']}")]])
+    reply = kb([[btn("↩️ ответить", f"re:{message.from_user.id}:{d['tid']}")]])
     try:
-        await bot.send_message(d["to"], f"✉️ Сообщение по тейку #{d['tid']}:")
+        await bot.send_message(d["to"], f"✉️ сообщение по тейку #{d['tid']}:")
         if len(msgs) > 1:
             await bot.copy_messages(d["to"], message.chat.id, [m.message_id for m in msgs])
-            await bot.send_message(d["to"], "Ответить можно кнопкой ниже 👇", reply_markup=reply)
+            await bot.send_message(d["to"], "ответить можно кнопкой ниже 👇", reply_markup=reply)
         else:
             await bot.copy_message(d["to"], message.chat.id, message.message_id, reply_markup=reply)
-        await message.answer("✅ Отправлено! Ответ придёт сюда.")
+        await message.answer("успешно отправлено! ответ придёт сюда.")
     except Exception:
-        await message.answer("😔 Не удалось доставить: собеседник заблокировал бота.")
+        await message.answer("не удалось доставить: собеседник заблокировал бота.")
 
 
 @router.callback_query(F.data.startswith("re:"))
@@ -328,16 +331,16 @@ async def cb_reply(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ContactSG.writing)
     await state.update_data(to=int(to), tid=int(tid))
-    await cb.message.answer("Напиши ответ 👇", reply_markup=CANCEL)
+    await cb.message.answer("напиши ответ 👇", reply_markup=CANCEL)
     await cb.answer()
 
 
 # ---------- подсказки ----------
 @router.message(StateFilter(TakeSG.type, TakeSG.cat, TakeSG.contact, TakeSG.confirm))
 async def hint_buttons(message: Message):
-    await message.answer("Выбери вариант кнопками выше 👆 или /cancel для отмены.")
+    await message.answer("выбери вариант кнопками выше 👆 или /cancel для отмены.")
 
 
 @router.message()
 async def hint_any(message: Message):
-    await message.answer("Пришли тейк текстом, с фото или альбомом 🙂")
+    await message.answer("пришли тейк текстом, с фото или альбомом")
