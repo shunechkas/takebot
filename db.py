@@ -62,10 +62,11 @@ async def init():
     _db = await aiosqlite.connect(DB_PATH)
     _db.row_factory = aiosqlite.Row
     await _db.executescript(SCHEMA)
-    try:
-        await _db.execute("ALTER TABLE takes ADD COLUMN contact TEXT")
-    except Exception:
-        pass  # колонка уже есть
+       for col in ("contact TEXT", "preview_msgs TEXT"):
+        try:
+            await _db.execute(f"ALTER TABLE takes ADD COLUMN {col}")
+        except Exception:
+            pass  # колонка уже есть
     for k, v in DEFAULTS.items():
         await _db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
                           (k, json.dumps(v, ensure_ascii=False)))
