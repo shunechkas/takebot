@@ -17,7 +17,7 @@ from render import btn, kb
 router = Router()
 router.message.filter(F.chat.type == "private")
 
-CANCEL = kb([[btn("❌ Отмена", "x")]])
+CANCEL = kb([[btn("❌ отмена", "x")]])
 CONTENT = F.text | F.photo | F.video | F.animation | F.document
 
 
@@ -76,7 +76,7 @@ async def gate(bot: Bot, uid: int) -> bool:
 
 
 def edit_kb(tid):
-    return kb([[btn("✏️ Изменить тейк", f"ed:{tid}")]])
+    return kb([[btn("✏️ изменить тейк", f"ed:{tid}")]])
 
 
 _tasks = set()
@@ -105,8 +105,8 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
         await state.set_state(ContactSG.writing)
         await state.update_data(to=take["user_id"], tid=take["id"])
         return await message.answer(
-            f"✉️ Напиши сообщение автору тейка #{take['id']}. Бот перешлёт его анонимно, "
-            "ответ придёт сюда. Если хочешь, чтобы автор написал тебе напрямую, укажи свой контакт.",
+            f"✉️ напиши сообщение автору тейка #{take['id']}. бот перешлёт его анонимно, "
+            "ответ придёт сюда. Если хочешь, чтобы автор написал тебе напрямую, укажи свой контакт",
             reply_markup=CANCEL)
     if await gate(bot, message.from_user.id):
         await state.set_state(TakeSG.content)
@@ -116,14 +116,14 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
 @router.callback_query(F.data == "chk")
 async def cb_check(cb: CallbackQuery, state: FSMContext, bot: Bot):
     if not await render.is_subscribed(bot, cb.from_user.id):
-        return await cb.answer("Подписка не найдена 🤔", show_alert=True)
+        return await cb.answer("подписка не найдена", show_alert=True)
     try:
         await cb.message.delete()
     except Exception:
         pass
     await state.set_state(TakeSG.content)
     await render.safe_send(bot, cb.from_user.id, await db.get_s("t_welcome"))
-    await cb.answer("Спасибо за подписку! 💜")
+    await cb.answer("спасибо за подписку! :3")
 
 
 @router.callback_query(F.data == "x")
@@ -227,7 +227,7 @@ async def on_contact_input(message: Message, state: FSMContext, bot: Bot):
     link = render.normalize_contact(message.text)
     if not link:
         return await message.answer(
-            "\nПришли @username или ссылку, которая начинается с https:// "
+            "пришли @username или ссылку, которая начинается с https:// "
             "или t.me/, либо выбери вариант кнопкой.", reply_markup=await contact_kb())
     await state.update_data(contact=link)
     await show_preview(message.chat.id, state, bot)
@@ -316,8 +316,8 @@ async def cb_edit(cb: CallbackQuery, state: FSMContext):
     await state.set_state(TakeSG.content)
     await state.update_data(edit_id=take["id"], type_tag=take["type_tag"], cat_tag=take["cat_tag"],
                             contact=take.get("contact"))
-    await cb.message.answer("пришли новую версию тейка"
-                            "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
+await cb.message.answer("пришли новую версию тейка\n"
+                        "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
     await cb.answer()
 
 
@@ -336,7 +336,7 @@ async def on_contact(message: Message, state: FSMContext, bot: Bot):
         await bot.send_message(d["to"], f"✉️ сообщение по тейку #{d['tid']}:")
         if len(msgs) > 1:
             await bot.copy_messages(d["to"], message.chat.id, [m.message_id for m in msgs])
-            await bot.send_message(d["to"], "ответить можно кнопкой ниже 👇", reply_markup=reply)
+            await bot.send_message(d["to"], "ответить можно кнопкой ниже", reply_markup=reply)
         else:
             await bot.copy_message(d["to"], message.chat.id, message.message_id, reply_markup=reply)
         await message.answer("успешно отправлено! ответ придёт сюда.")
@@ -350,14 +350,14 @@ async def cb_reply(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ContactSG.writing)
     await state.update_data(to=int(to), tid=int(tid))
-    await cb.message.answer("напиши ответ 👇", reply_markup=CANCEL)
+    await cb.message.answer("напиши ответ", reply_markup=CANCEL)
     await cb.answer()
 
 
 # ---------- подсказки ----------
 @router.message(StateFilter(TakeSG.type, TakeSG.cat, TakeSG.contact, TakeSG.confirm))
 async def hint_buttons(message: Message):
-    await message.answer("выбери вариант кнопками выше 👆 или /cancel для отмены.")
+    await message.answer("выбери вариант кнопками выше или /cancel для отмены")
 
 
 @router.message()
