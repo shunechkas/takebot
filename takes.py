@@ -19,9 +19,6 @@ router.message.filter(F.chat.type == "private")
 
 CANCEL = kb([[btn("❌ Отмена", "x")]])
 CONTENT = F.text | F.photo | F.video | F.animation | F.document
-CONTACT_KB = kb([[btn("🤖 Анонимно через бота", "cn:bot")],
-                 [btn("🚫 Без контакта", "cn:none")],
-                 [btn("❌ Отмена", "x")]])
 
 
 class TakeSG(StatesGroup):
@@ -34,6 +31,18 @@ class TakeSG(StatesGroup):
 
 class ContactSG(StatesGroup):
     writing = State()
+
+
+async def contact_mode() -> str:
+    return await db.get_s("contact_mode") or "full"
+
+
+async def contact_kb():
+    rows = []
+    if await contact_mode() == "full":
+        rows.append([btn("🤖 Анонимно через бота", "cn:bot")])
+    rows += [[btn("🚫 Без контакта", "cn:none")], [btn("❌ Отмена", "x")]]
+    return kb(rows)
 
 
 def fmt_wait(sec: int) -> str:
@@ -181,20 +190,30 @@ async def cb_type(cb: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(TakeSG.cat, F.data.startswith("tc:"))
-async def cb_cat(cb: CallbackQuery, state: FSMContext):
+async def cb_cat(cb: CallbackQuery, state: FSMContext, bot: Bot):
     tag = await db.get_tag(int(cb.data[3:]))
     if not tag:
         return await cb.answer("Этот хештег уже удалён", show_alert=True)
     await state.update_data(cat_tag=tag["name"])
+    if await contact_mode() == "off":
+        # шаг с контактом выключен: сразу к превью, в посте не будет «Связаться с автором»
+        await state.update_data(contact="")
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+        await show_preview(cb.from_user.id, state, bot)
+        return await cb.answer()
     await state.set_state(TakeSG.contact)
-    await cb.message.edit_text(await db.get_s("t_ask_contact"), reply_markup=CONTACT_KB)
+    await cb.message.edit_text(await db.get_s("t_ask_contact"), reply_markup=await contact_kb())
     await cb.answer()
 
 
 # ---------- контакт (по желанию) ----------
 @router.callback_query(TakeSG.contact, F.data.startswith("cn:"))
 async def cb_contact_choice(cb: CallbackQuery, state: FSMContext, bot: Bot):
-    await state.update_data(contact="bot" if cb.data == "cn:bot" else "")
+    use_bot = cb.data == "cn:bot" and await contact_mode() == "full"
+    await state.update_data(contact="bot" if use_bot else "")
     try:
         await cb.message.delete()
     except Exception:
@@ -209,7 +228,7 @@ async def on_contact_input(message: Message, state: FSMContext, bot: Bot):
     if not link:
         return await message.answer(
             "Не похоже на контакт 🤔\nПришли @username или ссылку, которая начинается с https:// "
-            "или t.me/, либо выбери вариант кнопкой.", reply_markup=CONTACT_KB)
+            "или t.me/, либо выбери вариант кнопкой.", reply_markup=await contact_kb())
     await state.update_data(contact=link)
     await show_preview(message.chat.id, state, bot)
 
@@ -257,7 +276,7 @@ async def cb_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await cb.message.answer(f"✏️ Тейк #{tid} обновлён и снова на проверке.", reply_markup=edit_kb(tid))
     else:
         tid = await db.create_take(user_id=uid, type_tag=d["type_tag"], cat_tag=d["cat_tag"],
-                                   html=d["html"], media=media, contact=d.get("contact", "bot"),
+                                   html=d["html"], media=media, contact=d.get("contact", ""),
                                    status="pending", created=db.now())
         await db.set_last_take(uid, db.now())
         await cb.message.answer((await db.get_s("t_sent")).replace("{id}", str(tid)),
