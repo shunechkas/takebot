@@ -1,6 +1,8 @@
 import asyncio
 import html
-from datetime import datetime
+import re
+import time
+from datetime import datetime, timedelta
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
@@ -22,6 +24,7 @@ router.callback_query.filter(F.from_user.id == OWNER_ID)
 class AdminSG(StatesGroup):
     input = State()
     bcast = State()
+    bcast_btn = State()
     bcast_ok = State()
 
 
@@ -46,9 +49,25 @@ PROMPTS = {
     "add_mod": "ID или @username модератора (он должен хотя бы раз нажать /start в боте):",
     "ban": "ID или @username для бана:",
     "unban": "ID или @username для разбана:",
+    "pause_custom": "⏸ На сколько поставить паузу?\n\nПришли число минут, например <code>90</code>,\n"
+                    "или время по МСК, до которого будет пауза, например <code>18:30</code>",
 }
 AI_MODES = {"off": "выкл", "advice": "советует", "auto": "решает сам"}
+CONTACT_MODES = {
+    "full": "контакт + связь через бота",
+    "nobot": "только свой контакт",
+    "off": "не спрашивать",
+}
 HOME = [btn("⬅️ В меню", "a:home")]
+BTN_HELP = ("🔘 <b>Добавить кнопки-ссылки?</b>\n\n"
+            "Пришли по одной кнопке в строке:\n"
+            "<code>Наш канал - https://t.me/commscf</code>\n"
+            "<code>Правила - https://t.me/...</code>\n\n"
+            "Чтобы кнопки стояли в один ряд, раздели их <code>|</code>:\n"
+            "<code>Канал - https://t.me/a | Чат - https://t.me/b</code>\n\n"
+            "Вместо ссылки можно @username. У альбомов кнопки придут отдельным "
+            "сообщением сразу под ним (так устроен Telegram).")
+BTN_KB = kb([[btn("➡️ Без кнопок", "a:bcnb")], [btn("❌ Отмена", "a:home")]])
 
 
 async def show(target, text, rows):
@@ -63,22 +82,46 @@ async def show(target, text, rows):
         await target.answer(text, reply_markup=markup)
 
 
+def until_time(hhmm: str) -> int:
+    """Ближайший момент hh:mm по МСК (сегодня или завтра)."""
+    now = datetime.now(moder.MSK)
+    t = datetime.strptime(hhmm.strip(), "%H:%M")
+    target = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return int(target.timestamp())
+
+
+async def pause_state():
+    """(идёт ли пауза, текст статуса)"""
+    if await db.get_s("paused"):
+        return True, "⏸ пауза (бессрочно)"
+    until = await db.get_s("pause_until") or 0
+    if until > time.time():
+        return True, f"⏸ пауза до {datetime.fromtimestamp(until, moder.MSK):%d.%m %H:%M} МСК"
+    return False, "▶️ работает"
+
+
 async def menu(target):
-    paused = await db.get_s("paused")
-    mode = AI_MODES[await db.get_s("ai_mode")]
+    paused, status = await pause_state()
+    mode = AI_MODES.get(await db.get_s("ai_mode"), "выкл")
+    cmode = CONTACT_MODES.get(await db.get_s("contact_mode") or "full", CONTACT_MODES["full"])
     text = (f"⚙️ <b>Панель управления</b>\n\n"
-            f"Статус: {'⏸ пауза' if paused else '▶️ работает'}\n"
+            f"Статус: {status}\n"
             f"В очереди: {await db.queue_count()}  |  Кулдаун: {await db.get_s('cooldown_min'):g} мин\n"
             f"Расписание (МСК): {await db.get_s('sched_start')}–{await db.get_s('sched_end')}\n"
-            f"Лимит тейков: раз в {await db.get_s('limit_hours'):g} ч  |  ИИ: {mode}")
+            f"Лимит тейков: раз в {await db.get_s('limit_hours'):g} ч  |  ИИ: {mode}\n"
+            f"Контакты: {cmode}")
     await show(target, text, [
         [btn("🎨 Оформление и тексты", "a:texts")],
         [btn("🏷 Хештеги", "a:tags"), btn(f"🤖 ИИ: {mode}", "a:ai")],
+        [btn("📩 Контакты", "a:ct")],
         [btn("⏱ Кулдаун", "a:in:cooldown_min"), btn("🕘 Расписание", "a:in:sched"),
          btn("🔢 Лимит", "a:in:limit_hours")],
         [btn("👮 Модераторы", "a:mods"), btn("🚫 Баны", "a:bans")],
         [btn("📣 Рассылка", "a:bc"), btn("📊 Статистика", "a:stats")],
-        [btn("📋 Очередь", "a:queue"), btn("▶️ Возобновить" if paused else "⏸ Пауза", "a:pause")],
+        [btn("📋 Очередь", "a:queue"),
+         btn("▶️ Снять паузу", "a:pt:off") if paused else btn("⏸ Пауза", "a:pz")],
     ])
 
 
@@ -94,10 +137,53 @@ async def cb_home(cb: CallbackQuery, state: FSMContext):
     await menu(cb)
 
 
-@router.callback_query(F.data == "a:pause")
-async def cb_pause(cb: CallbackQuery):
-    await db.set_s("paused", not await db.get_s("paused"))
+# ---------- пауза ----------
+@router.callback_query(F.data.in_({"a:pz", "a:pause"}))
+async def cb_pause_menu(cb: CallbackQuery):
+    start = await db.get_s("sched_start")
+    await show(cb, "⏸ <b>Пауза публикаций</b>\n\nВо время паузы бот принимает тейки, модерация "
+                   "и ИИ работают, но в канал ничего не выходит. Когда пауза закончится, тейки "
+                   "пойдут по расписанию и кулдауну, по одному.", [
+        [btn("30 мин", "a:pt:30"), btn("1 ч", "a:pt:60"), btn("3 ч", "a:pt:180")],
+        [btn(f"🌅 До {start} (начало расписания)", "a:pt:morning")],
+        [btn("✏️ Своё время", "a:in:pause_custom")],
+        [btn("⏸ Бессрочно (до ручного снятия)", "a:pt:forever")],
+        HOME])
+
+
+@router.callback_query(F.data.startswith("a:pt:"))
+async def cb_pause_set(cb: CallbackQuery):
+    v = cb.data[5:]
+    if v == "off":
+        await db.set_s("paused", False)
+        await db.set_s("pause_until", 0)
+    elif v == "forever":
+        await db.set_s("paused", True)
+    elif v == "morning":
+        await db.set_s("pause_until", until_time(await db.get_s("sched_start")))
+    else:
+        await db.set_s("pause_until", int(time.time()) + int(v) * 60)
     await menu(cb)
+
+
+# ---------- контакты ----------
+@router.callback_query(F.data.in_({"a:ct", "a:ctm"}))
+async def cb_contacts(cb: CallbackQuery):
+    order = list(CONTACT_MODES)
+    cur = await db.get_s("contact_mode") or "full"
+    if cur not in order:
+        cur = "full"
+    if cb.data == "a:ctm":
+        cur = order[(order.index(cur) + 1) % len(order)]
+        await db.set_s("contact_mode", cur)
+    text = (f"📩 <b>Контакты: {CONTACT_MODES[cur]}</b>\n\n"
+            "• <b>контакт + связь через бота</b>: автор оставляет @username или ссылку, "
+            "пишет анонимно через бота или выбирает «без контакта»\n"
+            "• <b>только свой контакт</b>: @username или ссылка либо «без контакта», "
+            "анонимной переписки нет\n"
+            "• <b>не спрашивать</b>: шага с контактом нет, в посте нет «Связаться с автором»\n\n"
+            "Уже опубликованные тейки не меняются.")
+    await show(cb, text, [[btn("🔄 Сменить режим", "a:ctm")], HOME])
 
 
 # ---------- тексты ----------
@@ -139,6 +225,14 @@ async def on_input(message: Message, state: FSMContext):
             a, b = (datetime.strptime(x.strip(), "%H:%M").strftime("%H:%M") for x in raw.split("-"))
             await db.set_s("sched_start", a)
             await db.set_s("sched_end", b)
+        elif key == "pause_custom":
+            if ":" in raw:
+                until = until_time(raw)
+            else:
+                mins = float(raw.replace(",", "."))
+                assert mins > 0
+                until = int(time.time() + mins * 60)
+            await db.set_s("pause_until", until)
         elif key in ("add_type", "add_cat"):
             assert raw
             name = ("#" + raw.lstrip("#")).replace(" ", "_")
@@ -265,6 +359,49 @@ async def cb_q_clear2(cb: CallbackQuery):
 
 
 # ---------- рассылка ----------
+def parse_buttons(raw: str):
+    """'Текст - ссылка | Текст2 - ссылка2' по строкам -> [[[текст, ссылка], ...], ...]"""
+    rows = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        row = []
+        for part in line.split("|"):
+            m = re.match(r"^\s*(.+?)\s+[-—–]\s+(\S+)\s*$", part)
+            url = render.normalize_contact(m.group(2)) if m else None
+            if not url:
+                raise ValueError(part.strip())
+            row.append([m.group(1)[:64], url])
+        rows.append(row)
+    return rows
+
+
+async def send_bc(bot: Bot, uid: int, ids: list, buttons):
+    markup = kb([[btn(t, url=u) for t, u in row] for row in buttons]) if buttons else None
+    if len(ids) > 1:
+        await bot.copy_messages(uid, OWNER_ID, ids)
+        if markup:
+            await bot.send_message(uid, "👇", reply_markup=markup)
+    else:
+        await bot.copy_message(uid, OWNER_ID, ids[0], reply_markup=markup)
+
+
+async def bc_preview(bot: Bot, state: FSMContext):
+    d = await state.get_data()
+    await bot.send_message(OWNER_ID, "👀 Так увидят рассылку:")
+    try:
+        await send_bc(bot, OWNER_ID, d["ids"], d.get("buttons"))
+    except Exception as e:
+        await state.set_state(AdminSG.bcast_btn)
+        return await bot.send_message(
+            OWNER_ID, f"😬 Не получилось: {html.escape(str(e))}\nПроверь ссылки и пришли кнопки ещё раз.",
+            reply_markup=BTN_KB)
+    await state.set_state(AdminSG.bcast_ok)
+    n = len(await db.active_user_ids())
+    await bot.send_message(OWNER_ID, f"Разослать {n} пользователям?",
+                           reply_markup=kb([[btn("✅ Разослать", "a:bcgo"), btn("❌ Отмена", "a:home")]]))
+
+
 @router.callback_query(F.data == "a:bc")
 async def cb_bc(cb: CallbackQuery, state: FSMContext):
     await state.set_state(AdminSG.bcast)
@@ -277,16 +414,36 @@ async def on_bc(message: Message, state: FSMContext):
     msgs = await render.gather(message)
     if msgs is None:
         return
-    await state.set_state(AdminSG.bcast_ok)
-    await state.update_data(ids=[m.message_id for m in msgs])
-    n = len(await db.active_user_ids())
-    await message.answer(f"Разослать {n} пользователям?",
-                         reply_markup=kb([[btn("✅ Разослать", "a:bcgo"), btn("❌ Отмена", "a:home")]]))
+    await state.set_state(AdminSG.bcast_btn)
+    await state.update_data(ids=[m.message_id for m in msgs], buttons=[])
+    await message.answer(BTN_HELP, reply_markup=BTN_KB, disable_web_page_preview=True)
+
+
+@router.message(AdminSG.bcast_btn, F.text)
+async def on_bc_btn(message: Message, state: FSMContext, bot: Bot):
+    try:
+        rows = parse_buttons(message.text)
+        assert rows
+    except Exception as e:
+        return await message.answer(
+            f"Не понял строку: <code>{html.escape(str(e))}</code>\n"
+            "Формат: <code>Текст - ссылка</code>. Попробуй ещё раз или нажми «Без кнопок».",
+            reply_markup=BTN_KB)
+    await state.update_data(buttons=rows)
+    await bc_preview(bot, state)
+
+
+@router.callback_query(AdminSG.bcast_btn, F.data == "a:bcnb")
+async def cb_bc_nobtn(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    await state.update_data(buttons=[])
+    await cb.answer()
+    await bc_preview(bot, state)
 
 
 @router.callback_query(AdminSG.bcast_ok, F.data == "a:bcgo")
 async def cb_bc_go(cb: CallbackQuery, state: FSMContext, bot: Bot):
-    ids = (await state.get_data())["ids"]
+    d = await state.get_data()
+    ids, buttons = d["ids"], d.get("buttons")
     await state.clear()
     await cb.message.edit_text("🚀 Рассылка запущена, по окончании пришлю отчёт.")
     await cb.answer()
@@ -295,10 +452,7 @@ async def cb_bc_go(cb: CallbackQuery, state: FSMContext, bot: Bot):
         ok = fail = 0
         for uid in await db.active_user_ids():
             try:
-                if len(ids) > 1:
-                    await bot.copy_messages(uid, OWNER_ID, ids)
-                else:
-                    await bot.copy_message(uid, OWNER_ID, ids[0])
+                await send_bc(bot, uid, ids, buttons)
                 ok += 1
             except Exception:
                 fail += 1
