@@ -258,6 +258,13 @@ async def tick(bot: Bot, force: bool = False) -> bool:
         if not force:
             if await db.get_s("paused"):
                 return False
+            until = await db.get_s("pause_until") or 0
+            if until:
+                if time.time() < until:
+                    return False
+                await db.set_s("pause_until", 0)
+                await render.safe_send(bot, OWNER_ID, "▶️ Пауза закончилась, тейки снова "
+                                                      "публикуются по расписанию.")
             if not in_window(await db.get_s("sched_start"), await db.get_s("sched_end")):
                 return False
             if time.time() - await db.get_s("last_post_at") < await db.get_s("cooldown_min") * 60:
