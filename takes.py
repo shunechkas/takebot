@@ -263,27 +263,46 @@ async def cb_rewrite(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
+async def fix_preview(bot: Bot, uid: int, tid: int):
+    """В превью подставляем ссылку анонимной связи с номером тейка (нужно для пересылки)."""
+    take = await db.get_take(tid)
+    ids = json.loads(take.get("preview_msgs") or "[]")
+    if not ids or take.get("contact") not in (None, "bot"):
+        return
+    text = await render.build_text(take, await render.contact_of(take))
+    try:
+        if json.loads(take["media"] or "[]"):
+            await bot.edit_message_caption(chat_id=uid, message_id=ids[0], caption=text)
+        else:
+            await bot.edit_message_text(text, chat_id=uid, message_id=ids[0])
+    except Exception:
+        pass
+
+
 @router.callback_query(TakeSG.confirm, F.data == "ok")
 async def cb_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await state.clear()
     await cb.message.edit_reply_markup(reply_markup=None)
     uid, media = cb.from_user.id, json.dumps(d["media"])
+    preview = json.dumps(d.get("preview_ids") or [])
     if d.get("edit_id"):
         take = await db.get_take(d["edit_id"])
         if not take or take["user_id"] != uid or take["status"] != "pending":
-            return await cb.message.answer("тейк уже проверен, изменить его нельзя")
+            return await cb.message.answer("Тейк уже проверен, изменить его нельзя.")
         await moder.delete_mod_msgs(bot, take)
-        await db.update_take(take["id"], html=d["html"], media=media, edited=1, ai_note=None)
+        await db.update_take(take["id"], html=d["html"], media=media, edited=1, ai_note=None,
+                             preview_msgs=preview)
         tid = take["id"]
-        await cb.message.answer(f"тейк #{tid} обновлён и снова на проверке", reply_markup=edit_kb(tid))
+        await cb.message.answer(f"✏️ Тейк #{tid} обновлён и снова на проверке.", reply_markup=edit_kb(tid))
     else:
         tid = await db.create_take(user_id=uid, type_tag=d["type_tag"], cat_tag=d["cat_tag"],
                                    html=d["html"], media=media, contact=d.get("contact", ""),
-                                   status="pending", created=db.now())
+                                   preview_msgs=preview, status="pending", created=db.now())
         await db.set_last_take(uid, db.now())
         await cb.message.answer((await db.get_s("t_sent")).replace("{id}", str(tid)),
                                 reply_markup=edit_kb(tid))
+    await fix_preview(bot, uid, tid)
     bg(moder.submit(bot, tid))
     await cb.answer()
 
