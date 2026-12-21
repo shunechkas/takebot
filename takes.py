@@ -175,7 +175,11 @@ async def on_content(message: Message, state: FSMContext, bot: Bot):
     await ask_tags(message.chat.id, state, bot)
 
 
-# ---------- хештеги: по одному из каждой категории ----------
+# ---------- хештеги: категории по очереди ----------
+async def is_multi(gid) -> bool:
+    return bool(await db.get_s(f"gmulti_{gid}"))
+
+
 async def current_group(state: FSMContext):
     """Следующая категория, в которой есть хештеги (пустые пропускаются)."""
     groups = await db.list_groups()
@@ -187,6 +191,71 @@ async def current_group(state: FSMContext):
         i += 1
     return i, None, None
 
+
+async def tags_kb(state: FSMContext, group, tags):
+    multi = await is_multi(group["id"])
+    sel = (await state.get_data()).get("sel", [])
+    rows = []
+    for t in tags:
+        mark = "✅ " if multi and t["id"] in sel else ""
+        rows.append([btn(mark + t["name"], f"tg:{t['id']}")])
+    if multi:
+        rows.append([btn(f"➡️ готово ({len(sel)})", "tg:done")])
+    rows.append([btn("❌ Отмена", "x")])
+    return kb(rows)
+
+
+async def ask_tags(chat_id: int, state: FSMContext, bot: Bot, msg: Message | None = None):
+    i, group, tags = await current_group(state)
+    if group is None:
+        # категории кончились (или их нет вовсе): собираем строку хештегов
+        picked = (await state.get_data()).get("picked", [])
+        await state.update_data(tags=" ".join(picked))
+        return await after_tags(chat_id, state, bot, msg)
+    await state.update_data(step=i, sel=[])
+    await state.set_state(TakeSG.tags)
+    text = await db.get_s("t_ask_type")
+    markup = await tags_kb(state, group, tags)
+    if msg:
+        try:
+            return await msg.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+    await bot.send_message(chat_id, text, reply_markup=markup)
+
+
+@router.callback_query(TakeSG.tags, F.data == "tg:done")
+async def cb_tags_done(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    i, group, tags = await current_group(state)
+    d = await state.get_data()
+    sel = d.get("sel", [])
+    names = [t["name"] for t in tags or [] if t["id"] in sel]
+    if not group or not names:
+        return await cb.answer("выбери хотя бы один хештег", show_alert=True)
+    await state.update_data(picked=d.get("picked", []) + names, step=i + 1)
+    await ask_tags(cb.from_user.id, state, bot, cb.message)
+    await cb.answer()
+
+
+@router.callback_query(TakeSG.tags, F.data.startswith("tg:"))
+async def cb_tag(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    tag = await db.get_tag(int(cb.data[3:]))
+    i, group, tags = await current_group(state)
+    if not tag or not group or tag["kind"] != str(group["id"]):
+        return await cb.answer("Этот хештег уже удалён", show_alert=True)
+    if await is_multi(group["id"]):
+        sel = (await state.get_data()).get("sel", [])
+        sel = [x for x in sel if x != tag["id"]] if tag["id"] in sel else sel + [tag["id"]]
+        await state.update_data(sel=sel)
+        try:
+            await cb.message.edit_reply_markup(reply_markup=await tags_kb(state, group, tags))
+        except Exception:
+            pass
+        return await cb.answer()
+    picked = (await state.get_data()).get("picked", []) + [tag["name"]]
+    await state.update_data(picked=picked, step=i + 1)
+    await ask_tags(cb.from_user.id, state, bot, cb.message)
+    await cb.answer()
 
 async def ask_tags(chat_id: int, state: FSMContext, bot: Bot, msg: Message | None = None):
     i, group, tags = await current_group(state)
