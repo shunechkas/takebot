@@ -31,7 +31,7 @@ class AdminSG(StatesGroup):
 TEXT_KEYS = {
     "header": "Шапка поста", "footer": "Подвал поста",
     "contact_btn": "Кнопка анонимной связи", "contact_link_btn": "Кнопка «Связаться»",
-    "t_welcome": "Приветствие", "t_ask_type": "Вопрос о типе", "t_ask_cat": "Вопрос о категории",
+    "t_welcome": "Приветствие", "t_ask_type": "Вопрос о хештегах",
     "t_ask_contact": "Вопрос о контакте",
     "t_sent": "После отправки ({id})", "t_accepted": "Принят ({id})",
     "t_rejected": "Отклонён ({id}, {reason})", "t_published": "Опубликован ({id}, {link})",
@@ -44,8 +44,8 @@ PROMPTS = {
     "sched": "Окно публикаций по МСК в формате <code>09:00-23:00</code>\n"
              "(<code>00:00-00:00</code> — круглосуточно, через полночь тоже можно: <code>20:00-02:00</code>)",
     "limit_hours": "Через сколько часов человек может прислать следующий тейк? (0 — без лимита)",
-    "add_type": "Новый хештег типа, например <code>#обмен</code>:",
-    "add_cat": "Новый хештег категории, например <code>#косплей</code>:",
+    "g_new": "Название новой категории (его видишь только ты), например <code>Тип</code> "
+             "или <code>Тематика</code>:",
     "add_mod": "ID или @username модератора (он должен хотя бы раз нажать /start в боте):",
     "ban": "ID или @username для бана:",
     "unban": "ID или @username для разбана:",
@@ -126,6 +126,19 @@ async def menu(target):
     ])
 
 
+@router.message(Command("admin", "cancel"))
+async def cmd_admin(message: Message, state: FSMContext):
+    await state.clear()
+    await menu(message)
+
+
+@router.callback_query(F.data == "a:home")
+async def cb_home(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await menu(cb)
+
+
+# ---------- пересылка ----------
 @router.callback_query(F.data.in_({"a:fw", "a:fwt"}))
 async def cb_forward(cb: CallbackQuery):
     if cb.data == "a:fwt":
@@ -139,17 +152,6 @@ async def cb_forward(cb: CallbackQuery):
             "Если переслать не получится (например, автор удалил переписку с ботом), "
             "тейк выйдет обычным способом. Работает для тейков, отправленных после включения.")
     await show(cb, text, [[btn("🔄 Выключить" if on else "🔄 Включить", "a:fwt")], HOME])
-
-@router.message(Command("admin", "cancel"))
-async def cmd_admin(message: Message, state: FSMContext):
-    await state.clear()
-    await menu(message)
-
-
-@router.callback_query(F.data == "a:home")
-async def cb_home(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
-    await menu(cb)
 
 
 # ---------- пауза ----------
@@ -201,7 +203,7 @@ async def cb_contacts(cb: CallbackQuery):
     await show(cb, text, [[btn("🔄 Сменить режим", "a:ctm")], HOME])
 
 
-# ---------- тексты ----------
+# ---------- тексты и ввод ----------
 @router.callback_query(F.data == "a:texts")
 async def cb_texts(cb: CallbackQuery):
     keys = list(TEXT_KEYS)
@@ -212,9 +214,13 @@ async def cb_texts(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("a:in:"))
 async def cb_input(cb: CallbackQuery, state: FSMContext):
     key = cb.data[5:]
-    await state.set_state(AdminSG.input)
-    await state.update_data(key=key)
-    if key in TEXT_KEYS:
+    if key.startswith("t_add:"):
+        group = await db.get_group(int(key[6:]))
+        if not group:
+            return await cb.answer("Категория уже удалена", show_alert=True)
+        prompt = (f"Пришли хештеги для категории «{html.escape(group['title'])}», по одному в строке:\n"
+                  "<code>#обмен</code>\n<code>#подарок</code>\n\n/admin — отмена")
+    elif key in TEXT_KEYS:
         cur = await db.get_s(key) or "<i>пусто</i>"
         if key in PLAIN:
             cur = html.escape(cur)
@@ -223,6 +229,8 @@ async def cb_input(cb: CallbackQuery, state: FSMContext):
         prompt = "Пришли новый вариант. Можно с форматированием и премиум-эмодзи.\n«-» — очистить, /admin — отмена."
     else:
         prompt = PROMPTS[key] + "\n\n/admin — отмена"
+    await state.set_state(AdminSG.input)
+    await state.update_data(key=key)
     await cb.message.answer(prompt)
     await cb.answer()
 
@@ -231,6 +239,7 @@ async def cb_input(cb: CallbackQuery, state: FSMContext):
 async def on_input(message: Message, state: FSMContext):
     key = (await state.get_data())["key"]
     raw = (message.text or message.caption or "").strip()
+    back_group = None
     try:
         if key in ("cooldown_min", "limit_hours"):
             v = float(raw.replace(",", "."))
@@ -248,10 +257,17 @@ async def on_input(message: Message, state: FSMContext):
                 assert mins > 0
                 until = int(time.time() + mins * 60)
             await db.set_s("pause_until", until)
-        elif key in ("add_type", "add_cat"):
+        elif key == "g_new":
             assert raw
-            name = ("#" + raw.lstrip("#")).replace(" ", "_")
-            await db.add_tag(key[4:], name)
+            back_group = await db.add_group(raw[:40])
+        elif key.startswith("t_add:"):
+            gid = int(key[6:])
+            names = [("#" + x.strip().lstrip("#").strip()).replace(" ", "_")
+                     for x in raw.splitlines() if x.strip().lstrip("#").strip()]
+            assert names
+            for name in names:
+                await db.add_tag(gid, name)
+            back_group = gid
         elif key in ("add_mod", "ban", "unban"):
             uid = await db.find_user(raw)
             assert uid
@@ -266,24 +282,85 @@ async def on_input(message: Message, state: FSMContext):
         return await message.answer("Не понял формат 🤔 Попробуй ещё раз или /admin для выхода.")
     await state.clear()
     await message.answer("✅ Сохранено")
-    await menu(message)
+    if back_group:
+        await group_page(message, back_group)
+    else:
+        await menu(message)
 
 
 # ---------- хештеги ----------
+async def tags_page(target):
+    groups = await db.list_groups()
+    rows = []
+    for g in groups:
+        n = len(await db.list_tags(g["id"]))
+        rows.append([btn(f"📂 {g['title']} ({n})", f"a:g:{g['id']}")])
+    rows.append([btn("➕ Новая категория", "a:in:g_new")])
+    text = ("🏷 <b>Хештеги</b>\n\nКатегории идут по порядку сверху вниз. Из каждой автор "
+            "обязательно выбирает один хештег, а все выбранные встают в пост одной строкой.\n\n")
+    text += ("Категорий нет, поэтому бот вообще не спрашивает хештеги." if not groups
+             else "Нажми на категорию, чтобы добавить или удалить хештеги.")
+    await show(target, text, rows + [HOME])
+
+
+async def group_page(target, gid: int):
+    group = await db.get_group(gid)
+    if not group:
+        return await tags_page(target)
+    tags = await db.list_tags(gid)
+    rows = [[btn(f"❌ {t['name']}", f"a:dt:{t['id']}")] for t in tags]
+    rows += [[btn("➕ Добавить хештеги", f"a:in:t_add:{gid}")],
+             [btn("⬆️ Выше", f"a:gu:{gid}"), btn("🗑 Удалить категорию", f"a:gx:{gid}")],
+             [btn("⬅️ К категориям", "a:tags")]]
+    text = (f"📂 <b>{html.escape(group['title'])}</b>\n\nАвтор обязательно выбирает один хештег "
+            "из этой категории. Нажми на хештег, чтобы удалить его.")
+    if not tags:
+        text += "\n\n⚠️ Пока пусто, поэтому категория пропускается."
+    await show(target, text, rows)
+
+
 @router.callback_query(F.data == "a:tags")
 async def cb_tags(cb: CallbackQuery):
-    rows = []
-    for kind, title in (("type", "Тип"), ("cat", "Категория")):
-        rows.append([btn(f"— {title} —", "a:tags")])
-        rows += [[btn(f"❌ {t['name']}", f"a:dt:{t['id']}")] for t in await db.list_tags(kind)]
-    rows.append([btn("➕ Тип", "a:in:add_type"), btn("➕ Категория", "a:in:add_cat")])
-    await show(cb, "🏷 Хештеги. Нажми на хештег, чтобы удалить его.", rows + [HOME])
+    await tags_page(cb)
+
+
+@router.callback_query(F.data.startswith("a:g:"))
+async def cb_group(cb: CallbackQuery):
+    await group_page(cb, int(cb.data[4:]))
+
+
+@router.callback_query(F.data.startswith("a:gu:"))
+async def cb_group_up(cb: CallbackQuery):
+    await db.move_group_up(int(cb.data[5:]))
+    await tags_page(cb)
+
+
+@router.callback_query(F.data.startswith("a:gx:"))
+async def cb_group_del(cb: CallbackQuery):
+    gid = int(cb.data[5:])
+    group = await db.get_group(gid)
+    if not group:
+        return await tags_page(cb)
+    await show(cb, f"Удалить категорию «{html.escape(group['title'])}» вместе со всеми её хештегами?",
+               [[btn("Да, удалить", f"a:gy:{gid}"), btn("Нет", f"a:g:{gid}")]])
+
+
+@router.callback_query(F.data.startswith("a:gy:"))
+async def cb_group_del2(cb: CallbackQuery):
+    await db.del_group(int(cb.data[5:]))
+    await tags_page(cb)
 
 
 @router.callback_query(F.data.startswith("a:dt:"))
 async def cb_del_tag(cb: CallbackQuery):
-    await db.del_tag(int(cb.data[5:]))
-    await cb_tags(cb)
+    tag = await db.get_tag(int(cb.data[5:]))
+    if not tag:
+        return await tags_page(cb)
+    await db.del_tag(tag["id"])
+    if str(tag["kind"]).isdigit():
+        await group_page(cb, int(tag["kind"]))
+    else:
+        await tags_page(cb)
 
 
 # ---------- ИИ ----------
@@ -338,12 +415,12 @@ async def cb_bans(cb: CallbackQuery):
 @router.callback_query(F.data == "a:stats")
 async def cb_stats(cb: CallbackQuery):
     s = await db.stats()
-    cats = "\n".join(f"  {c}: {n}" for c, n in s["cats"]) or "  пока пусто"
+    cats = "\n".join(f"  {html.escape(c or 'без хештегов')}: {n}" for c, n in s["cats"]) or "  пока пусто"
     await show(cb, f"📊 <b>Статистика</b>\n\n👥 Пользователей: {s['users']} (в бане {s['banned']})\n"
                    f"📝 Тейков всего: {s['total']}, за сутки: {s['day']}\n"
                    f"⏳ На проверке: {s['pending']}\n📋 В очереди: {s['approved']}\n"
                    f"📢 Опубликовано: {s['published']}\n❌ Отклонено: {s['rejected']}\n"
-                   f"🤖 Решил ИИ: {s['ai']}\n\nПо категориям:\n{cats}", [HOME])
+                   f"🤖 Решил ИИ: {s['ai']}\n\nПо хештегам:\n{cats}", [HOME])
 
 
 @router.callback_query(F.data == "a:queue")
