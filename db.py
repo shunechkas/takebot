@@ -11,7 +11,7 @@ DEFAULTS = {
     "contact_btn": "✉️ Написать автору",
     "contact_link_btn": "📩 Связаться с автором",
     "t_welcome": "Привет! 👋\n\nОтправь сюда свой тейк одним сообщением: текст, фото или альбом.",
-    "t_ask_type": "Выбери тип тейка:",
+    "t_ask_type": "Выбери хештег:",
     "t_ask_cat": "Выбери категорию:",
     "t_ask_contact": "Как с тобой связаться? 📇\n\nПришли @username или любую ссылку: на анонимные "
                      "вопросы, профиль и т.д. Не хочешь оставлять контакт? Выбери вариант кнопкой ниже.",
@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS users (
     banned INTEGER DEFAULT 0, last_take INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS mods (id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS tags (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT);
+CREATE TABLE IF NOT EXISTS tag_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, pos INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS takes (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
     type_tag TEXT, cat_tag TEXT, html TEXT, media TEXT,
@@ -62,7 +64,7 @@ async def init():
     _db = await aiosqlite.connect(DB_PATH)
     _db.row_factory = aiosqlite.Row
     await _db.executescript(SCHEMA)
-    for col in ("contact TEXT", "preview_msgs TEXT"):
+    for col in ("contact TEXT", "preview_msgs TEXT", "tags TEXT"):
         try:
             await _db.execute(f"ALTER TABLE takes ADD COLUMN {col}")
         except Exception:
@@ -70,11 +72,20 @@ async def init():
     for k, v in DEFAULTS.items():
         await _db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
                           (k, json.dumps(v, ensure_ascii=False)))
-    if await _one("SELECT COUNT(*) FROM tags") == 0:
-        for kind, names in (("type", ["#покупка", "#продажа"]),
-                            ("cat", ["#арт", "#фикрайтерство", "#значки", "#другоетворчество"])):
-            for name in names:
-                await _db.execute("INSERT INTO tags(kind, name) VALUES(?, ?)", (kind, name))
+    if not await get_s("tags_v2"):
+        # один раз: старые «тип» и «категория» превращаются в обычные категории хештегов
+        if await _one("SELECT COUNT(*) FROM tags") == 0:
+            for kind, names in (("type", ["#покупка", "#продажа"]),
+                                ("cat", ["#арт", "#фикрайтерство", "#значки", "#другоетворчество"])):
+                for name in names:
+                    await _db.execute("INSERT INTO tags(kind, name) VALUES(?, ?)", (kind, name))
+        pos = 0
+        for kind, title in (("type", "Тип"), ("cat", "Категория")):
+            if await _one("SELECT COUNT(*) FROM tags WHERE kind=?", kind):
+                pos += 1
+                cur = await _db.execute("INSERT INTO tag_groups(title, pos) VALUES(?, ?)", (title, pos))
+                await _db.execute("UPDATE tags SET kind=? WHERE kind=?", (str(cur.lastrowid), kind))
+        await set_s("tags_v2", True)
     await _db.commit()
 
 
@@ -164,9 +175,42 @@ async def del_mod(uid):
     await _exec("DELETE FROM mods WHERE id=?", uid)
 
 
+# ---------- категории хештегов ----------
+async def list_groups():
+    return await _all("SELECT * FROM tag_groups ORDER BY pos, id")
+
+
+async def get_group(gid):
+    return await _row("SELECT * FROM tag_groups WHERE id=?", gid)
+
+
+async def add_group(title) -> int:
+    pos = (await _one("SELECT COALESCE(MAX(pos), 0) FROM tag_groups")) + 1
+    cur = await _exec("INSERT INTO tag_groups(title, pos) VALUES(?, ?)", title, pos)
+    return cur.lastrowid
+
+
+async def del_group(gid):
+    await _db.execute("DELETE FROM tags WHERE kind=?", (str(gid),))
+    await _exec("DELETE FROM tag_groups WHERE id=?", gid)
+
+
+async def move_group_up(gid):
+    ids = [g["id"] for g in await list_groups()]
+    if gid not in ids:
+        return
+    i = ids.index(gid)
+    if i == 0:
+        return
+    ids[i - 1], ids[i] = ids[i], ids[i - 1]
+    for pos, x in enumerate(ids):
+        await _db.execute("UPDATE tag_groups SET pos=? WHERE id=?", (pos, x))
+    await _db.commit()
+
+
 # ---------- хештеги ----------
 async def list_tags(kind):
-    return await _all("SELECT * FROM tags WHERE kind=? ORDER BY id", kind)
+    return await _all("SELECT * FROM tags WHERE kind=? ORDER BY id", str(kind))
 
 
 async def get_tag(tid):
@@ -174,7 +218,7 @@ async def get_tag(tid):
 
 
 async def add_tag(kind, name):
-    await _exec("INSERT INTO tags(kind, name) VALUES(?, ?)", kind, name)
+    await _exec("INSERT INTO tags(kind, name) VALUES(?, ?)", str(kind), name)
 
 
 async def del_tag(tid):
@@ -220,7 +264,8 @@ async def stats():
     }
     for st in ("pending", "approved", "published", "rejected"):
         s[st] = await _one("SELECT COUNT(*) FROM takes WHERE status=?", st)
-    cur = await _db.execute("SELECT cat_tag, COUNT(*) FROM takes WHERE status='published' "
-                            "GROUP BY cat_tag ORDER BY 2 DESC")
+    cur = await _db.execute(
+        "SELECT COALESCE(tags, TRIM(COALESCE(type_tag, '') || ' ' || COALESCE(cat_tag, ''))), "
+        "COUNT(*) FROM takes WHERE status='published' GROUP BY 1 ORDER BY 2 DESC LIMIT 15")
     s["cats"] = await cur.fetchall()
     return s
