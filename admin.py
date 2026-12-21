@@ -289,17 +289,22 @@ async def on_input(message: Message, state: FSMContext):
 
 
 # ---------- хештеги ----------
+async def mode_name(gid) -> str:
+    return "несколько" if await db.get_s(f"gmulti_{gid}") else "один"
+
+
 async def tags_page(target):
     groups = await db.list_groups()
     rows = []
     for g in groups:
         n = len(await db.list_tags(g["id"]))
-        rows.append([btn(f"📂 {g['title']} ({n})", f"a:g:{g['id']}")])
+        rows.append([btn(f"📂 {g['title']} ({n}, выбор: {await mode_name(g['id'])})", f"a:g:{g['id']}")])
     rows.append([btn("➕ Новая категория", "a:in:g_new")])
-    text = ("🏷 <b>Хештеги</b>\n\nКатегории идут по порядку сверху вниз. Из каждой автор "
-            "обязательно выбирает один хештег, а все выбранные встают в пост одной строкой.\n\n")
+    text = ("🏷 <b>Хештеги</b>\n\nКатегории идут по порядку сверху вниз. В каждой автор "
+            "обязательно выбирает хештег: один или несколько, смотря как настроена категория. "
+            "Все выбранные встают в пост одной строкой.\n\n")
     text += ("Категорий нет, поэтому бот вообще не спрашивает хештеги." if not groups
-             else "Нажми на категорию, чтобы добавить или удалить хештеги.")
+             else "Нажми на категорию, чтобы настроить её.")
     await show(target, text, rows + [HOME])
 
 
@@ -307,13 +312,23 @@ async def group_page(target, gid: int):
     group = await db.get_group(gid)
     if not group:
         return await tags_page(target)
+    title = html.escape(group["title"])
+    mode = await db.get_s(f"gmulti_{gid}")
+    if mode is None:
+        return await show(target, f"📂 <b>{title}</b>\n\nСколько хештегов автор сможет выбрать "
+                                  "в этой категории?", [
+            [btn("☝️ Только один", f"a:gm:{gid}:0")],
+            [btn("✅ Несколько", f"a:gm:{gid}:1")],
+            [btn("⬅️ К категориям", "a:tags")]])
     tags = await db.list_tags(gid)
     rows = [[btn(f"❌ {t['name']}", f"a:dt:{t['id']}")] for t in tags]
     rows += [[btn("➕ Добавить хештеги", f"a:in:t_add:{gid}")],
+             [btn(f"🔁 Выбор: {'несколько' if mode else 'один'}", f"a:gm:{gid}:{0 if mode else 1}")],
              [btn("⬆️ Выше", f"a:gu:{gid}"), btn("🗑 Удалить категорию", f"a:gx:{gid}")],
              [btn("⬅️ К категориям", "a:tags")]]
-    text = (f"📂 <b>{html.escape(group['title'])}</b>\n\nАвтор обязательно выбирает один хештег "
-            "из этой категории. Нажми на хештег, чтобы удалить его.")
+    text = (f"📂 <b>{title}</b>\n\nАвтор обязательно выбирает "
+            f"{'один или несколько хештегов' if mode else 'один хештег'} из этой категории. "
+            "Нажми на хештег, чтобы удалить его.")
     if not tags:
         text += "\n\n⚠️ Пока пусто, поэтому категория пропускается."
     await show(target, text, rows)
@@ -327,6 +342,13 @@ async def cb_tags(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("a:g:"))
 async def cb_group(cb: CallbackQuery):
     await group_page(cb, int(cb.data[4:]))
+
+
+@router.callback_query(F.data.startswith("a:gm:"))
+async def cb_group_mode(cb: CallbackQuery):
+    _, _, gid, v = cb.data.split(":")
+    await db.set_s(f"gmulti_{gid}", v == "1")
+    await group_page(cb, int(gid))
 
 
 @router.callback_query(F.data.startswith("a:gu:"))
@@ -361,32 +383,6 @@ async def cb_del_tag(cb: CallbackQuery):
         await group_page(cb, int(tag["kind"]))
     else:
         await tags_page(cb)
-
-
-# ---------- ИИ ----------
-@router.callback_query(F.data.in_({"a:ai", "a:aim", "a:ail"}))
-async def cb_ai(cb: CallbackQuery):
-    if cb.data == "a:aim":
-        order = list(AI_MODES)
-        cur = await db.get_s("ai_mode")
-        await db.set_s("ai_mode", order[(order.index(cur) + 1) % len(order)])
-    if cb.data == "a:ail":
-        await db.set_s("ai_log", not await db.get_s("ai_log"))
-    mode = await db.get_s("ai_mode")
-    log = await db.get_s("ai_log")
-    warn = "" if AI_API_KEY else "\n\n⚠️ В .env не указан AI_API_KEY, поэтому ИИ не будет работать."
-    text = (f"🤖 <b>ИИ-модерация: {AI_MODES[mode]}</b>\n\n"
-            "• <b>советует</b>: пишет вердикт в группе, решают модераторы\n"
-            "• <b>решает сам</b>: уверенные тейки принимает или отклоняет без группы, "
-            "в группу уходят только спорные\n\n"
-            "📝 <b>Отчёты</b>: после решения ИИ в группу приходит короткая строка "
-            "с кнопками, чтобы отменить решение\n\n"
-            f"Правила:\n<i>{html.escape(await db.get_s('ai_rules'))}</i>{warn}")
-    await show(cb, text, [
-        [btn("🔄 Сменить режим", "a:aim")],
-        [btn(f"📝 Отчёты в группу: {'вкл' if log else 'выкл'}", "a:ail")],
-        [btn("✏️ Правила", "a:in:ai_rules")], HOME])
-
 
 # ---------- модераторы и баны ----------
 @router.callback_query(F.data == "a:mods")
