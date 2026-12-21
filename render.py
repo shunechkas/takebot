@@ -68,6 +68,9 @@ def extract_media(m: Message):
 
 
 def tags_line(take: dict) -> str:
+    """Новые тейки хранят все хештеги в поле tags, старые — в type_tag и cat_tag."""
+    if take.get("tags") is not None:
+        return take["tags"]
     return f"{take.get('type_tag') or ''} {take.get('cat_tag') or ''}".strip()
 
 
