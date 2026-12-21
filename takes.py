@@ -23,8 +23,7 @@ CONTENT = F.text | F.photo | F.video | F.animation | F.document
 
 class TakeSG(StatesGroup):
     content = State()
-    type = State()
-    cat = State()
+    tags = State()
     contact = State()
     confirm = State()
 
@@ -172,41 +171,72 @@ async def on_content(message: Message, state: FSMContext, bot: Bot):
     await state.update_data(html=html_text, media=media)
     if data.get("edit_id"):
         return await show_preview(message.chat.id, state, bot)
-    await state.set_state(TakeSG.type)
-    rows = [[btn(t["name"], f"tt:{t['id']}")] for t in await db.list_tags("type")]
-    await message.answer(await db.get_s("t_ask_type"), reply_markup=kb(rows + [[btn("❌ Отмена", "x")]]))
+    await state.update_data(picked=[], step=0)
+    await ask_tags(message.chat.id, state, bot)
 
 
-@router.callback_query(TakeSG.type, F.data.startswith("tt:"))
-async def cb_type(cb: CallbackQuery, state: FSMContext):
+# ---------- хештеги: по одному из каждой категории ----------
+async def current_group(state: FSMContext):
+    """Следующая категория, в которой есть хештеги (пустые пропускаются)."""
+    groups = await db.list_groups()
+    i = (await state.get_data()).get("step", 0)
+    while i < len(groups):
+        tags = await db.list_tags(groups[i]["id"])
+        if tags:
+            return i, groups[i], tags
+        i += 1
+    return i, None, None
+
+
+async def ask_tags(chat_id: int, state: FSMContext, bot: Bot, msg: Message | None = None):
+    i, group, tags = await current_group(state)
+    if group is None:
+        # категории кончились (или их нет вовсе): собираем строку хештегов
+        picked = (await state.get_data()).get("picked", [])
+        await state.update_data(tags=" ".join(picked))
+        return await after_tags(chat_id, state, bot, msg)
+    await state.update_data(step=i)
+    await state.set_state(TakeSG.tags)
+    rows = [[btn(t["name"], f"tg:{t['id']}")] for t in tags] + [[btn("❌ Отмена", "x")]]
+    text = await db.get_s("t_ask_type")
+    if msg:
+        try:
+            return await msg.edit_text(text, reply_markup=kb(rows))
+        except Exception:
+            pass
+    await bot.send_message(chat_id, text, reply_markup=kb(rows))
+
+
+@router.callback_query(TakeSG.tags, F.data.startswith("tg:"))
+async def cb_tag(cb: CallbackQuery, state: FSMContext, bot: Bot):
     tag = await db.get_tag(int(cb.data[3:]))
-    if not tag:
+    i, group, _ = await current_group(state)
+    if not tag or not group or tag["kind"] != str(group["id"]):
         return await cb.answer("Этот хештег уже удалён", show_alert=True)
-    await state.update_data(type_tag=tag["name"])
-    await state.set_state(TakeSG.cat)
-    rows = [[btn(t["name"], f"tc:{t['id']}")] for t in await db.list_tags("cat")]
-    await cb.message.edit_text(await db.get_s("t_ask_cat"), reply_markup=kb(rows + [[btn("❌ Отмена", "x")]]))
+    picked = (await state.get_data()).get("picked", []) + [tag["name"]]
+    await state.update_data(picked=picked, step=i + 1)
+    await ask_tags(cb.from_user.id, state, bot, cb.message)
     await cb.answer()
 
 
-@router.callback_query(TakeSG.cat, F.data.startswith("tc:"))
-async def cb_cat(cb: CallbackQuery, state: FSMContext, bot: Bot):
-    tag = await db.get_tag(int(cb.data[3:]))
-    if not tag:
-        return await cb.answer("Этот хештег уже удалён", show_alert=True)
-    await state.update_data(cat_tag=tag["name"])
+async def after_tags(chat_id: int, state: FSMContext, bot: Bot, msg: Message | None = None):
     if await contact_mode() == "off":
         # шаг с контактом выключен: сразу к превью, в посте не будет «Связаться с автором»
         await state.update_data(contact="")
+        if msg:
+            try:
+                await msg.delete()
+            except Exception:
+                pass
+        return await show_preview(chat_id, state, bot)
+    await state.set_state(TakeSG.contact)
+    text, markup = await db.get_s("t_ask_contact"), await contact_kb()
+    if msg:
         try:
-            await cb.message.delete()
+            return await msg.edit_text(text, reply_markup=markup)
         except Exception:
             pass
-        await show_preview(cb.from_user.id, state, bot)
-        return await cb.answer()
-    await state.set_state(TakeSG.contact)
-    await cb.message.edit_text(await db.get_s("t_ask_contact"), reply_markup=await contact_kb())
-    await cb.answer()
+    await bot.send_message(chat_id, text, reply_markup=markup)
 
 
 # ---------- контакт (по желанию) ----------
@@ -235,7 +265,7 @@ async def on_contact_input(message: Message, state: FSMContext, bot: Bot):
 
 async def show_preview(chat_id: int, state: FSMContext, bot: Bot):
     d = await state.get_data()
-    take = {k: d.get(k) for k in ("html", "media", "type_tag", "cat_tag", "contact")}
+    take = {k: d.get(k) for k in ("html", "media", "type_tag", "cat_tag", "tags", "contact")}
     text = await render.build_text(take, await render.contact_of(take))
     limit = (1024 if d["media"] else 4096) - 30
     if render.plain_len(text) > limit:
@@ -296,7 +326,7 @@ async def cb_ok(cb: CallbackQuery, state: FSMContext, bot: Bot):
         tid = take["id"]
         await cb.message.answer(f"✏️ Тейк #{tid} обновлён и снова на проверке.", reply_markup=edit_kb(tid))
     else:
-        tid = await db.create_take(user_id=uid, type_tag=d["type_tag"], cat_tag=d["cat_tag"],
+        tid = await db.create_take(user_id=uid, tags=d.get("tags", ""),
                                    html=d["html"], media=media, contact=d.get("contact", ""),
                                    preview_msgs=preview, status="pending", created=db.now())
         await db.set_last_take(uid, db.now())
@@ -315,7 +345,7 @@ async def cb_edit(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(TakeSG.content)
     await state.update_data(edit_id=take["id"], type_tag=take["type_tag"], cat_tag=take["cat_tag"],
-                            contact=take.get("contact"))
+                            tags=take.get("tags"), contact=take.get("contact"))
     await cb.message.answer("пришли новую версию тейка\n"
                             "хештеги и способ связи останутся такими же", reply_markup=CANCEL)
     await cb.answer()
@@ -355,7 +385,7 @@ async def cb_reply(cb: CallbackQuery, state: FSMContext):
 
 
 # ---------- подсказки ----------
-@router.message(StateFilter(TakeSG.type, TakeSG.cat, TakeSG.contact, TakeSG.confirm))
+@router.message(StateFilter(TakeSG.tags, TakeSG.contact, TakeSG.confirm))
 async def hint_buttons(message: Message):
     await message.answer("выбери вариант кнопками выше или /cancel для отмены")
 
